@@ -1,0 +1,13 @@
+<resources>
+    <style name="BaseTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+    <color name="paper">#151515</color>
+    <color name="ink">#F5F5F5</color>
+    <color name="muted">#AEAEAE</color>
+    <color name="soft">#272727</color>
+    <color name="stroke">#404040</color>
+    <color name="positive">#70DAB0</color>
+    <color name="error">#FFA9A5</color>
+</resources>
