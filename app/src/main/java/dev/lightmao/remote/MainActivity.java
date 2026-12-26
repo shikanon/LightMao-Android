@@ -113,7 +113,7 @@ public class MainActivity extends Activity {
 
     private ImageView mao(int size) {
         ImageView img = new ImageView(this);
-        img.setImageResource(R.drawable.mao);
+        img.setImageResource(R.drawable.moon_cat);
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(size), dp(size));
         p.gravity = Gravity.CENTER;
         img.setLayoutParams(p);

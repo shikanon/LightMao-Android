@@ -3,7 +3,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
-    <application android:label="轻喵" android:icon="@drawable/mao"
+    <application android:label="轻喵" android:icon="@drawable/launcher" android:roundIcon="@drawable/launcher"
         android:allowBackup="false" android:usesCleartextTraffic="false"
         android:theme="@style/AppTheme">
         <activity android:name=".ScanActivity" android:screenOrientation="portrait"
