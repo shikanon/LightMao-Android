@@ -18,6 +18,7 @@ import org.json.*;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.concurrent.*;
+import java.util.regex.Pattern;
 
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -40,6 +41,7 @@ public class MainActivity extends MaoActivity {
     private ScrollView scroll;
     private TextView status, title;
     private EditText input;
+    private DecisionCard decision;
     private final Runnable poll =
             () -> {
                 if (active && session != null) readSession();
@@ -105,6 +107,7 @@ public class MainActivity extends MaoActivity {
         page++;
         ui.removeCallbacks(poll);
         session = null;
+        decision = null;
         input = search = null;
         title = detail = noResults = null;
         action = null;
@@ -573,6 +576,95 @@ public class MainActivity extends MaoActivity {
                 });
     }
 
+    // Skip generic fallback labels, keeping the original model indices intact.
+    private static final Pattern OTHER = Pattern.compile(
+            "^(?:其他|其它|other)\\s*(?:[（(](?:请说明|请填写|自定义|请补充|请指定|please specify)[)）])?[:：…]*$",
+            Pattern.CASE_INSENSITIVE);
+
+    private final class DecisionCard extends LinearLayout {
+        final String runId, choiceId;
+        final RadioGroup choices = new RadioGroup(MainActivity.this);
+        final EditText custom = field("输入你的想法或具体要求…");
+        final TextView confirm = button("确认并继续", 0, true, this::answer);
+        int selected = -1;
+
+        DecisionCard(JSONObject item) throws JSONException {
+            super(MainActivity.this);
+            runId = run;
+            choiceId = item.getString("id");
+            setOrientation(VERTICAL);
+            setBackground(box(soft, 20));
+            setPadding(dp(16), dp(16), dp(16), dp(16));
+            add(this, text("等待你选择", 13, positive, true), 0);
+            add(this, text(item.getString("question"), 17, ink, true), 6);
+            JSONArray options = item.getJSONArray("options");
+            for (int i = 0; i < options.length(); i++) {
+                String label = options.getString(i);
+                if (!OTHER.matcher(label.trim()).matches()) option(label, i);
+            }
+            option("其他", -2);
+            add(this, choices, 8);
+            custom.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4000)});
+            custom.setBackground(box(paper, 12));
+            custom.setVisibility(GONE);
+            add(this, custom, 4);
+            add(this, text("仅用于本次选择，不更改权限。", 12, muted, false), 10);
+            add(this, confirm, 12);
+            choices.setOnCheckedChangeListener((group, checked) -> {
+                RadioButton choice = group.findViewById(checked);
+                selected = choice == null ? -1 : (int) choice.getTag();
+                custom.setVisibility(selected == -2 ? VISIBLE : GONE);
+                if (selected == -2) custom.requestFocus();
+                update();
+            });
+            watch(custom, this::update);
+            update();
+        }
+
+        private void option(String label, int index) {
+            RadioButton row = new RadioButton(MainActivity.this);
+            row.setId(View.generateViewId());
+            row.setTag(index);
+            row.setText(label);
+            row.setTextSize(15);
+            row.setTextColor(ink);
+            row.setButtonTintList(android.content.res.ColorStateList.valueOf(positive));
+            row.setMinHeight(dp(48));
+            row.setPadding(dp(6), dp(8), 0, dp(8));
+            choices.addView(row, new RadioGroup.LayoutParams(-1, -2));
+        }
+
+        void update() {
+            boolean ready = selected >= 0 || (selected == -2 && !custom.getText().toString().trim().isEmpty());
+            confirm.setEnabled(!writing && ready);
+            confirm.setAlpha(confirm.isEnabled() ? 1f : 0.45f);
+            custom.setEnabled(!writing);
+            for (int i = 0; i < choices.getChildCount(); i++)
+                choices.getChildAt(i).setEnabled(!writing);
+        }
+
+        private void answer() {
+            if (writing || decision != this || !runId.equals(run) || !confirm.isEnabled()) return;
+            String id = session;
+            String key = selected == -2 ? "customText" : "index";
+            String value = selected == -2 ? custom.getText().toString().trim() : Integer.toString(selected);
+            feedback("正在提交回答…", false);
+            ui.removeCallbacks(poll);
+            request(true, () -> remote.call("decision", "session", id, "run", runId,
+                            "id", choiceId, key, value),
+                    r -> {
+                        list.removeView(this);
+                        decision = null;
+                        detail.setText("已回答，等待电脑继续…");
+                        feedback("", false);
+                        version = snapshot = "";
+                        readSession();
+                    });
+            update();
+            updateAction();
+        }
+    }
+
     private void readSession() {
         if (loading || writing || session == null) return;
         ui.removeCallbacks(poll);
@@ -580,7 +672,7 @@ public class MainActivity extends MaoActivity {
         String known = version;
         request(
                 false,
-                () -> remote.call("view", "session", id, "version", known),
+                () -> remote.call("view", "session", id, "version", known, "decisions", "1"),
                 r -> {
                     reconnectDelay = 2000;
                     if (r.optBoolean("unchanged")) {
@@ -599,17 +691,27 @@ public class MainActivity extends MaoActivity {
                                 case "interrupted" -> "任务中断";
                                 default -> "等待任务";
                             };
-                    if (!run.isEmpty()) label = "执行中  ·  工具调用 " + r.optInt("tools") + " 次";
-                    feedback("", false);
+                    JSONObject item = run.isEmpty() ? null : r.optJSONObject("decision");
+                    if (item != null) label = "等待你选择";
+                    else if (!run.isEmpty()) label = "执行中  ·  工具调用 " + r.optInt("tools") + " 次";
+                    feedback(!run.isEmpty() && !r.has("decision")
+                            ? "此电脑端暂不支持同步提问，如有等待请在电脑上查看。" : "", false);
                     detail.setText(label);
                     detail.setTextColor(state.equals("failed") ? error : run.isEmpty() ? muted : positive);
                     input.setEnabled(true);
-                    input.setHint(run.isEmpty() ? "给轻喵发送任务" : "可先写下下一条任务");
+                    input.setHint(item != null ? "请在问题卡片中回答" :
+                            run.isEmpty() ? "给轻喵发送任务" : "可先写下下一条任务");
                     String next = r.toString();
                     if (!next.equals(snapshot)) {
                         boolean bottom =
                                 list.getHeight() - scroll.getScrollY() - scroll.getHeight() < dp(96)
                                         || snapshot.isEmpty();
+                        if (item == null) decision = null;
+                        else if (decision == null || !decision.runId.equals(run)
+                                || !decision.choiceId.equals(item.getString("id"))) {
+                            decision = new DecisionCard(item);
+                            bottom = true;
+                        }
                         list.removeAllViews();
                         JSONArray messages = r.getJSONArray("messages");
                         if (r.optBoolean("older"))
@@ -621,12 +723,13 @@ public class MainActivity extends MaoActivity {
                             JSONObject m = messages.getJSONObject(i);
                             bubble(m.optString("role").equals("user"), m.optString("text"));
                         }
-                        if (!run.isEmpty())
+                        if (!run.isEmpty() && (item == null || !r.optString("progress").isEmpty()))
                             bubble(
                                     false,
                                     r.optString("progress").isEmpty()
                                             ? "轻喵正在处理…"
                                             : r.optString("progress"));
+                        if (decision != null) add(list, decision, 18);
                         if (!r.optString("failure").isEmpty())
                             add(list, text(r.optString("failure"), 15, error, false), 12);
                         snapshot = next;
@@ -703,6 +806,7 @@ public class MainActivity extends MaoActivity {
                                     if (session != null) {
                                         input.setEnabled(true);
                                         updateAction();
+                                        if (decision != null) decision.update();
                                     }
                                     String msg;
                                     if (e instanceof Remote.Failure) msg = e.getMessage();
@@ -731,6 +835,10 @@ public class MainActivity extends MaoActivity {
                                     }
                                     if (session != null) {
                                         version = "";
+                                        if (write && active && decision != null) {
+                                            ui.removeCallbacks(poll);
+                                            ui.postDelayed(poll, 1500);
+                                        }
                                         if (!write && active && remote instanceof InternetRemote) {
                                             ui.removeCallbacks(poll);
                                             ui.postDelayed(poll, reconnectDelay);

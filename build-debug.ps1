@@ -23,7 +23,7 @@ $src = "$PSScriptRoot\app\src\main"
 $manifest = (Get-Content "$src\AndroidManifest.xml" -Raw -Encoding UTF8).Replace('<manifest ', '<manifest package="dev.lightmao.remote" ')
 [IO.File]::WriteAllText("$work\AndroidManifest.xml", $manifest)
 Invoke-BuildTool "$tools\aapt2.exe" @('compile','--dir',"$src\res",'-o',"$work\resources.zip")
-Invoke-BuildTool "$tools\aapt2.exe" @('link','-I',$api,'-A',"$src\assets",'--manifest',"$work\AndroidManifest.xml",'--min-sdk-version','26','--target-sdk-version','35','--version-code','3','--version-name','0.2.1','--java',"$work\java",'-o',"$work\raw.apk","$work\resources.zip")
+Invoke-BuildTool "$tools\aapt2.exe" @('link','-I',$api,'-A',"$src\assets",'--manifest',"$work\AndroidManifest.xml",'--min-sdk-version','26','--target-sdk-version','35','--version-code','4','--version-name','0.2.2','--java',"$work\java",'-o',"$work\raw.apk","$work\resources.zip")
 $files = (Get-ChildItem "$src\java","$work\java" -Recurse -Filter '*.java').FullName
 Invoke-BuildTool javac (@('-encoding','UTF-8','--release','17','-classpath',"$api;$jar",'-d',"$work\classes") + $files)
 Invoke-BuildTool jar @('cf',"$work\app.jar",'-C',"$work\classes",'.')
