@@ -29,6 +29,15 @@ final class InternetRemote extends Remote {
     private final long until;
     private final ConnectivityManager connectivity;
 
+    // The desktop can recreate a missing relay room after an outage.
+    static final class RelayUnavailable extends IOException {
+        final int status;
+
+        RelayUnavailable(int status) {
+            this.status = status;
+        }
+    }
+
     private InternetRemote(Context ctx, String peer, String hex, String name, long until)
             throws Failure {
         if (!peer.matches("[0-9a-f]{64}") || !hex.matches("[0-9a-f]{64}"))
@@ -147,10 +156,10 @@ final class InternetRemote extends Remote {
                         key,
                         message.toString().getBytes(StandardCharsets.UTF_8),
                         "LM2/request".getBytes(StandardCharsets.UTF_8));
-        // Let Android select the default network and proxy, including fallback on handover.
+        // Resolve DNS and reuse sockets only on the current default network.
         Network network = connectivity.getActiveNetwork();
         if (network == null) throw new IOException("Offline");
-        HttpsURLConnection c = (HttpsURLConnection) new URL(SERVICE).openConnection();
+        HttpsURLConnection c = (HttpsURLConnection) network.openConnection(new URL(SERVICE));
         boolean read =
                 action.equals("view") || action.equals("sessions") || action.equals("projects");
         try {
@@ -166,9 +175,12 @@ final class InternetRemote extends Remote {
                 out.write(wire);
             }
             int status = c.getResponseCode();
-            if (status == 410) throw new Failure("电脑当前离线或配对已失效，请确认轻喵仍在运行");
-            if (status == 409) throw new Failure("上一项任务仍在同步，请稍后刷新");
-            if (status != 200) throw new IOException();
+            if (status == 410 && action.equals("pair")) throw new Failure("配对码已失效，请重新扫码");
+            if (status == 409 && !read) throw new Failure("上一项任务仍在同步，请稍后刷新");
+            if (status == 410 || status == 409 || status == 408 || status == 429 || status >= 500)
+                throw new RelayUnavailable(status);
+            if (status == 401 || status == 403) throw new Failure("公网连接未获授权，请重新扫码");
+            if (status != 200) throw new Failure("中继请求失败（" + status + "），请检查连接");
             try (InputStream in = c.getInputStream();
                     ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] buffer = new byte[8192];

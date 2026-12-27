@@ -5,6 +5,8 @@ import android.app.*;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.*;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.view.inputmethod.InputMethodManager;
@@ -31,7 +33,10 @@ public class MainActivity extends MaoActivity {
     // Only InternetRemote persists a session, encrypted with Android Keystore.
     private static Remote remote;
     private String version = "";
-    private int reconnectDelay = 2000;
+    private int reconnectDelay = 1000;
+    private Runnable pendingRead;
+    private boolean unconfirmedWrite;
+    private ConnectivityManager.NetworkCallback networkCallback;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private int page;
@@ -46,6 +51,27 @@ public class MainActivity extends MaoActivity {
             () -> {
                 if (active && session != null) readSession();
             };
+
+    private void retryRead() {
+        if (active && !loading && !writing && pendingRead != null) pendingRead.run();
+    }
+
+    private final Runnable retry = this::retryRead;
+
+    private String scheduleRetry(Exception error, Runnable read) {
+        ui.removeCallbacks(poll);
+        pendingRead = read;
+        if (active) ui.postDelayed(retry, reconnectDelay);
+        reconnectDelay = Math.min(15000, reconnectDelay * 2);
+        if (error instanceof InternetRemote.RelayUnavailable relay) {
+            if (relay.status == 409) return "上一项请求仍在同步，稍后自动刷新…";
+            if (relay.status == 410)
+                return reconnectDelay < 15000 ? "暂时联系不上电脑，正在重连…"
+                        : "仍在重连，请确认电脑在线。若轻喵已重启或关闭连接，请断开后重新扫码。";
+            return "中继暂不可用，正在重连…";
+        }
+        return "网络中断，正在重连电脑…";
+    }
 
     // Keep drafts in memory across theme changes, never in saved-state storage.
     private static class Workspace {
@@ -106,6 +132,10 @@ public class MainActivity extends MaoActivity {
                 .hideSoftInputFromWindow(root.getWindowToken(), 0);
         page++;
         ui.removeCallbacks(poll);
+        ui.removeCallbacks(retry);
+        pendingRead = null;
+        reconnectDelay = 1000;
+        unconfirmedWrite = false;
         session = null;
         decision = null;
         input = search = null;
@@ -388,11 +418,16 @@ public class MainActivity extends MaoActivity {
     private void projects() {
         screen();
         project = null;
-        header("我的电脑", this::projects);
+        header("我的电脑", this::loadProjects);
+        loadProjects();
+    }
+
+    private void loadProjects() {
         feedback("正在读取项目…", false);
         request(false, () -> remote.call("projects"), r -> {
             feedback("", false);
             JSONArray items = r.getJSONArray("projects");
+            list.removeViews(1, list.getChildCount() - 1); // Keep the search placeholder.
             for (int i = 0; i < items.length(); i++) {
                 JSONObject item = items.getJSONObject(i);
                 row(item.getString("name"), "", "", () -> {
@@ -407,7 +442,7 @@ public class MainActivity extends MaoActivity {
 
     private void sessions() {
         screen();
-        header(projectName, this::sessions);
+        header(projectName, () -> loadPage(""));
         TextView create = button("新建会话", R.drawable.ic_edit, true, () -> {
             if (writing) return;
             String id = project;
@@ -429,7 +464,8 @@ public class MainActivity extends MaoActivity {
         request(false, () -> remote.call("sessions", "project", id, "cursor", cursor), r -> {
             feedback("", false);
             JSONArray items = r.getJSONArray("sessions");
-            if (!cursor.isEmpty()) list.removeViewAt(list.getChildCount() - 1);
+            if (cursor.isEmpty()) list.removeViews(1, list.getChildCount() - 1);
+            else list.removeViewAt(list.getChildCount() - 1);
             for (int i = 0; i < items.length(); i++) {
                 JSONObject item = items.getJSONObject(i);
                 String sub = item.optString("preview").replaceFirst("^#{1,6} +", "");
@@ -448,7 +484,6 @@ public class MainActivity extends MaoActivity {
         screen();
         session = id;
         run = snapshot = version = "";
-        reconnectDelay = 2000;
         header("会话", this::readSession);
         feedback("正在同步…", false);
         list.setPadding(dp(20), dp(8), dp(20), dp(12));
@@ -674,7 +709,6 @@ public class MainActivity extends MaoActivity {
                 false,
                 () -> remote.call("view", "session", id, "version", known, "decisions", "1"),
                 r -> {
-                    reconnectDelay = 2000;
                     if (r.optBoolean("unchanged")) {
                         if (active) ui.postDelayed(poll, run.isEmpty() ? 8000 : 1800);
                         return;
@@ -774,8 +808,12 @@ public class MainActivity extends MaoActivity {
 
     private <T> void request(boolean write, Callable<T> job, Success<T> success) {
         int epoch = page;
-        if (write) writing = true;
-        else loading = true;
+        ui.removeCallbacks(retry);
+        pendingRead = null;
+        if (write) {
+            writing = true;
+            unconfirmedWrite = false;
+        } else loading = true;
         worker.submit(
                 () -> {
                     try {
@@ -788,8 +826,15 @@ public class MainActivity extends MaoActivity {
                                         loading = false;
                                         if (writing) return;
                                     }
+                                    reconnectDelay = 1000;
                                     try {
                                         success.accept(result);
+                                        if (!write && unconfirmedWrite) {
+                                            unconfirmedWrite = false;
+                                            Toast.makeText(MainActivity.this,
+                                                    "已刷新，请核对上次操作结果，避免重复提交",
+                                                    Toast.LENGTH_LONG).show();
+                                        }
                                     } catch (Exception e) {
                                         feedback("数据格式异常，请更新电脑端", true);
                                     }
@@ -813,38 +858,27 @@ public class MainActivity extends MaoActivity {
                                     else if (e instanceof SSLHandshakeException
                                             || e instanceof SSLPeerUnverifiedException)
                                         msg = "无法验证连接，请检查系统时间和网络";
-                                    else if (write && remote != null) msg = "未收到确认，请刷新查看结果，避免重复提交";
-                                    else msg = "连接失败，请检查网络和电脑配对状态";
-                                    // Only read operations may be automatically retried.
-                                    if (!write
-                                            && session == null
+                                    else if (e instanceof java.io.IOException
                                             && remote instanceof InternetRemote
-                                            && !(e instanceof Remote.Failure)) {
-                                        msg = "网络中断，正在重连电脑…";
-                                        ui.postDelayed(
-                                                () -> {
-                                                    if (epoch == page
-                                                            && active
-                                                            && !writing
-                                                            && !loading) {
-                                                        if (project == null) projects();
-                                                        else sessions();
-                                                    }
-                                                },
-                                                5000);
-                                    }
+                                            && !(e instanceof java.net.ProtocolException)) {
+                                        // Never replay a mutation. Reconcile its result with a fresh read.
+                                        if (write) {
+                                            unconfirmedWrite = true;
+                                            scheduleRetry(e, session == null
+                                                    ? () -> loadPage("") : this::readSession);
+                                            msg = "未收到确认，正在刷新结果，请勿重复提交";
+                                        } else {
+                                            // Keep the list cursor but invalidate the chat version.
+                                            msg = scheduleRetry(e, session == null
+                                                    ? () -> request(false, job, success) : this::readSession);
+                                        }
+                                    } else if (write && remote != null) msg = "未收到确认，请刷新查看结果，避免重复提交";
+                                    else msg = "连接失败，请检查网络和电脑配对状态";
                                     if (session != null) {
                                         version = "";
-                                        if (write && active && decision != null) {
+                                        if (write && active && decision != null && pendingRead == null) {
                                             ui.removeCallbacks(poll);
                                             ui.postDelayed(poll, 1500);
-                                        }
-                                        if (!write && active && remote instanceof InternetRemote) {
-                                            ui.removeCallbacks(poll);
-                                            ui.postDelayed(poll, reconnectDelay);
-                                            reconnectDelay = Math.min(15000, reconnectDelay * 2);
-                                            if (!(e instanceof Remote.Failure))
-                                                msg = "网络中断，正在重连电脑…";
                                         }
                                     }
                                     feedback(msg, true);
@@ -868,12 +902,23 @@ public class MainActivity extends MaoActivity {
     protected void onResume() {
         super.onResume();
         active = true;
-        if (session != null) readSession();
+        networkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                if (networkCallback == this) retryRead();
+            }
+        };
+        getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(networkCallback, ui);
+        if (pendingRead != null) retryRead();
+        else if (session != null) readSession();
     }
 
     @Override
     protected void onPause() {
         active = false;
+        getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
+        networkCallback = null;
+        ui.removeCallbacks(retry);
         ui.removeCallbacks(poll);
         super.onPause();
     }
