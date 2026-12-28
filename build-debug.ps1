@@ -19,15 +19,28 @@ if (!(Test-Path $jar)) {
     Invoke-WebRequest -UseBasicParsing 'https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar' -OutFile $jar
 }
 if ((Get-FileHash $jar).Hash -ne '8D8064C1636FDAEF7189DD9055C7D59950A8940A12F2293956446EC3C109FD82') { throw 'Invalid ZXing jar' }
+$markdown = @{
+    'commonmark' = '679338E0B7FC15C02D275D598654B01A149893BC28A87992E90123C8D06AF25B'
+    'commonmark-ext-gfm-tables' = 'B54DC332F931E6D07C2766144C087B08F3693677E368151A67020B4E95BB4B99'
+}
+$libs = @($jar)
+foreach ($module in $markdown.Keys) {
+    $file = "$module-0.24.0.jar"
+    if (!(Test-Path "$out\$file")) {
+        Invoke-WebRequest -UseBasicParsing "https://repo.maven.apache.org/maven2/org/commonmark/$module/0.24.0/$file" -OutFile "$out\$file"
+    }
+    if ((Get-FileHash "$out\$file").Hash -ne $markdown[$module]) { throw "Invalid $file" }
+    $libs += "$out\$file"
+}
 $src = "$PSScriptRoot\app\src\main"
 $manifest = (Get-Content "$src\AndroidManifest.xml" -Raw -Encoding UTF8).Replace('<manifest ', '<manifest package="dev.lightmao.remote" ')
 [IO.File]::WriteAllText("$work\AndroidManifest.xml", $manifest)
 Invoke-BuildTool "$tools\aapt2.exe" @('compile','--dir',"$src\res",'-o',"$work\resources.zip")
-Invoke-BuildTool "$tools\aapt2.exe" @('link','-I',$api,'-A',"$src\assets",'--manifest',"$work\AndroidManifest.xml",'--min-sdk-version','26','--target-sdk-version','35','--version-code','5','--version-name','0.2.3','--java',"$work\java",'-o',"$work\raw.apk","$work\resources.zip")
+Invoke-BuildTool "$tools\aapt2.exe" @('link','-I',$api,'-A',"$src\assets",'--manifest',"$work\AndroidManifest.xml",'--min-sdk-version','26','--target-sdk-version','35','--version-code','6','--version-name','0.2.4','--java',"$work\java",'-o',"$work\raw.apk","$work\resources.zip")
 $files = (Get-ChildItem "$src\java","$work\java" -Recurse -Filter '*.java').FullName
-Invoke-BuildTool javac (@('-encoding','UTF-8','--release','17','-classpath',"$api;$jar",'-d',"$work\classes") + $files)
+Invoke-BuildTool javac (@('-encoding','UTF-8','--release','17','-classpath',"$api;$($libs -join ';')",'-d',"$work\classes") + $files)
 Invoke-BuildTool jar @('cf',"$work\app.jar",'-C',"$work\classes",'.')
-Invoke-BuildTool java @('-cp',"$tools\lib\d8.jar",'com.android.tools.r8.D8','--min-api','26','--lib',$api,'--output',"$work\dex","$work\app.jar",$jar)
+Invoke-BuildTool java (@('-cp',"$tools\lib\d8.jar",'com.android.tools.r8.D8','--min-api','26','--lib',$api,'--output',"$work\dex","$work\app.jar") + $libs)
 Invoke-BuildTool jar @('uf',"$work\raw.apk",'-C',"$work\dex",'classes.dex')
 Invoke-BuildTool "$tools\zipalign.exe" @('-f','4',"$work\raw.apk","$work\aligned.apk")
 $key = "$HOME\.android\debug.keystore"

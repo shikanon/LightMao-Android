@@ -47,6 +47,7 @@ public class MainActivity extends MaoActivity {
     private TextView status, title;
     private EditText input;
     private DecisionCard decision;
+    private FilePreview preview;
     private final Runnable poll =
             () -> {
                 if (active && session != null) readSession();
@@ -707,7 +708,7 @@ public class MainActivity extends MaoActivity {
         String known = version;
         request(
                 false,
-                () -> remote.call("view", "session", id, "version", known, "decisions", "1"),
+                () -> remote.call("view", "session", id, "version", known, "decisions", "1", "files", "1"),
                 r -> {
                     if (r.optBoolean("unchanged")) {
                         if (active) ui.postDelayed(poll, run.isEmpty() ? 8000 : 1800);
@@ -755,14 +756,14 @@ public class MainActivity extends MaoActivity {
                         } else list.setGravity(Gravity.TOP);
                         for (int i = 0; i < messages.length(); i++) {
                             JSONObject m = messages.getJSONObject(i);
-                            bubble(m.optString("role").equals("user"), m.optString("text"));
+                            bubble(m.optString("role").equals("user"), m.optString("text"), m);
                         }
                         if (!run.isEmpty() && (item == null || !r.optString("progress").isEmpty()))
                             bubble(
                                     false,
                                     r.optString("progress").isEmpty()
                                             ? "轻喵正在处理…"
-                                            : r.optString("progress"));
+                                            : r.optString("progress"), null);
                         if (decision != null) add(list, decision, 18);
                         if (!r.optString("failure").isEmpty())
                             add(list, text(r.optString("failure"), 15, error, false), 12);
@@ -774,20 +775,48 @@ public class MainActivity extends MaoActivity {
                 });
     }
 
-    private void bubble(boolean mine, String value) {
-        TextView v = text("", 16, ink, false);
-        v.setText(mine ? value : MessageText.format(value));
-        v.setLineSpacing(dp(4), 1);
-        v.setTextIsSelectable(true);
+    private void bubble(boolean mine, String value, JSONObject message) {
         if (mine) {
+            TextView v = text(value, 16, ink, false);
+            v.setLineSpacing(dp(4), 1);
+            v.setTextIsSelectable(true);
             v.setPadding(dp(16), dp(11), dp(16), dp(11));
             v.setBackground(box(soft, 20));
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
+            p.gravity = Gravity.END;
+            p.setMargins(dp(36), dp(16), 0, 0);
+            list.addView(v, p);
+            return;
         }
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
-        p.gravity = mine ? Gravity.END : Gravity.START;
-        p.setMargins(mine ? dp(36) : 0, dp(16), 0, 0);
-        list.addView(v, p);
-        if (!mine && !value.isEmpty()) {
+        LinearLayout reply = layout(true);
+        add(list, reply, 16);
+        JSONArray entries = message == null ? null : message.optJSONArray("files");
+        java.util.ArrayList<String> files = new java.util.ArrayList<>();
+        if (entries != null) {
+            for (int i = 0; i < entries.length(); i++) files.add(entries.optString(i));
+        }
+        java.util.function.Consumer<String> open = path -> {
+            if (preview != null && preview.isShowing()) return;
+            preview = new FilePreview(this, path, () -> preview = null);
+            preview.load(worker, remote, session, message.optString("id"), path);
+        };
+        new MessageText(this, files, open).render(reply, value);
+        if (!files.isEmpty()) {
+            TextView show = button("预览文件  ·  " + files.size(), R.drawable.ic_folder, false, () -> {
+                String[] names = files.stream().sorted().toArray(String[]::new);
+                String[] labels = new String[names.length];
+                for (int i = 0; i < names.length; i++) {
+                    String name = names[i].substring(names[i].lastIndexOf('/') + 1);
+                    long matches = files.stream().filter(f -> f.equals(name) || f.endsWith("/" + name)).count();
+                    labels[i] = matches == 1 ? name : names[i];
+                }
+                new AlertDialog.Builder(this).setTitle("会话文件")
+                        .setItems(labels, (d, i) -> open.accept(names[i]))
+                        .setNegativeButton("取消", null).show();
+            });
+            add(reply, show, 14);
+        }
+        if (!value.isEmpty()) {
             ImageButton copy = tool(R.drawable.ic_copy, "复制回复", () -> {
                 getSystemService(ClipboardManager.class).setPrimaryClip(
                         ClipData.newPlainText("轻喵", value));
@@ -916,6 +945,7 @@ public class MainActivity extends MaoActivity {
     @Override
     protected void onPause() {
         active = false;
+        if (preview != null && preview.isShowing()) preview.pauseMedia();
         getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
         networkCallback = null;
         ui.removeCallbacks(retry);
@@ -925,6 +955,7 @@ public class MainActivity extends MaoActivity {
 
     @Override
     protected void onDestroy() {
+        if (preview != null) preview.dismiss();
         worker.shutdownNow();
         ui.removeCallbacksAndMessages(null);
         super.onDestroy();

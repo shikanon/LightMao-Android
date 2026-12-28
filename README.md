@@ -20,6 +20,7 @@
 
 - 点输入框左下角的项目名可切换项目。点新会话里的任务建议只会把文字填入输入框，编辑后再发送。
 - 任务执行时，顶部显示工具调用次数。可以先写好下一条任务，待当前任务结束后手动发送。回复下方的复制按钮可复制完整的当前回复文本。
+- Android 0.2.4 使用 CommonMark 排版回复与 Markdown 文档，宽表格和代码块可横向滑动。连接支持文件预览的电脑端后，点回复里的文件链接，或点「预览文件」选择成品。支持 MP3、WAV 等音频，Markdown、纯文本、图片、视频和 PDF。单文件最大 64 MiB，文本最大 2 MiB。文件在点开时才从在线电脑读取，关闭预览后删除手机缓存文件。旧电脑端仍可查看回复。
 - 从 Android 0.2.2 起，打开会话后可同步支持提问功能的桌面端正在等待的选择题。两端只接受一次有效回答。提交后若连接中断，先刷新会话查看状态，手机不会自动重发答案。
 - 草稿按会话暂存在内存中。断开配对或应用进程结束后清除。
 - 外观跟随系统浅色或深色模式。启动器和应用内共用官网月弧图标 `moon_cat.webp`。
@@ -28,7 +29,7 @@
 
 Android Studio 打开本目录，使用 JDK 17 或 21、SDK Platform 35、Build Tools 35.0.0。运行 `.\gradlew.bat :app:assembleDebug` 或 `./gradlew :app:assembleDebug`，包装器会下载并校验 Gradle 8.11.1。原生 Java 界面使用 ZXing Core 3.5.3 离线识别二维码。
 
-Windows 还可设置 `JAVA_HOME`、`ANDROID_HOME` 后执行以下命令。脚本直接使用 Android SDK 工具，首次下载 ZXing 并检查 SHA-256，使用本机 Android 调试证书签名。
+Windows 还可设置 `JAVA_HOME`、`ANDROID_HOME` 后执行以下命令。脚本直接使用 Android SDK 工具，首次下载 ZXing、CommonMark 及表格扩展并检查 SHA-256，使用本机 Android 调试证书签名。
 
 ```powershell
 .\build-debug.ps1
@@ -52,7 +53,8 @@ adb reverse tcp:54321 tcp:54321
 | projects | 无 | 列出可用项目 |
 | sessions | project、可选 cursor | 分页浏览会话 |
 | create | project | 新建会话 |
-| view | session、可选 decisions=1 | 读取最近消息、当前任务、进度和未回答的 decision（id、question、options） |
+| view | session、可选 decisions=1、files=1 | 读取最近消息、当前任务、进度和未回答的 decision（id、question、options） |
+| preview | session、message、path、offset、token | 按字节偏移读取该条回复 files 内的文件。首块 offset=0，后续携带首块返回的 token。返回 base64 数据 data 和总字节数 size |
 | decision | session、run、id、index 或 customText | 回答当前问题，index 为原始选项从 0 开始的序号，自填内容最多 4000 字符 |
 | send | session、prompt | 提交文字任务 |
 | stop | run | 停止指定任务 |
