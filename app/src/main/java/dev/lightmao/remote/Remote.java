@@ -5,9 +5,17 @@ import android.content.Context;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.util.concurrent.Executor;
 
 abstract class Remote {
     String computer;
+    boolean mobileMedia;
+    String lastProject, lastSession;
+
+    void remember(Context context, String project, String session, Executor worker) {
+        lastProject = project;
+        lastSession = session;
+    }
 
     static final class Failure extends IOException {
         Failure(String message) {

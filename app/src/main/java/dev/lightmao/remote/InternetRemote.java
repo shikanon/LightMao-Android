@@ -8,6 +8,7 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.*;
@@ -15,6 +16,7 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.Arrays;
+import java.util.concurrent.Executor;
 
 import javax.crypto.*;
 import javax.crypto.spec.GCMParameterSpec;
@@ -66,6 +68,7 @@ final class InternetRemote extends Remote {
                             new byte[0]);
             if (!prefs(ctx)
                     .edit()
+                    .remove("position")
                     .putString("session", Base64.encodeToString(encrypted, Base64.NO_WRAP))
                     .commit()) throw new IOException();
         } catch (Exception failure) {
@@ -91,8 +94,42 @@ final class InternetRemote extends Remote {
         return ctx.getSharedPreferences(ALIAS, Context.MODE_PRIVATE);
     }
 
-    static void forget(Context ctx) {
-        prefs(ctx).edit().remove("session").apply();
+    static synchronized void forget(Context ctx) {
+        prefs(ctx).edit().remove("session").remove("position").apply();
+    }
+
+    // A resume pointer is optional. Never invalidate pairing if it cannot be read.
+    @Override
+    void remember(Context ctx, String project, String session, Executor worker) {
+        super.remember(ctx, project, session, worker);
+        worker.execute(() -> savePosition(ctx, project, session));
+    }
+
+    private void savePosition(Context ctx, String project, String session) {
+        try {
+            byte[] ids = new JSONArray().put(project).put(session).toString().getBytes(StandardCharsets.UTF_8);
+            byte[] data = encrypt(storageKey(), ids, peer.getBytes(StandardCharsets.UTF_8));
+            synchronized (InternetRemote.class) {
+                if (prefs(ctx).contains("session"))
+                    prefs(ctx).edit().putString("position", Base64.encodeToString(data, Base64.NO_WRAP)).apply();
+            }
+        } catch (Exception ignored) {
+            prefs(ctx).edit().remove("position").apply();
+        }
+    }
+
+    private void restorePosition(Context ctx) {
+        String saved = prefs(ctx).getString("position", null);
+        if (saved == null) return;
+        try {
+            byte[] raw = decrypt(storageKey(), Base64.decode(saved, Base64.NO_WRAP),
+                    peer.getBytes(StandardCharsets.UTF_8));
+            JSONArray ids = new JSONArray(new String(raw, StandardCharsets.UTF_8));
+            lastProject = ids.getString(0);
+            lastSession = ids.getString(1);
+        } catch (Exception ignored) {
+            prefs(ctx).edit().remove("position").apply();
+        }
     }
 
     static InternetRemote restore(Context ctx) {
@@ -102,7 +139,10 @@ final class InternetRemote extends Remote {
             byte[] raw = decrypt(storageKey(), Base64.decode(data, Base64.NO_WRAP), new byte[0]);
             InternetRemote saved =
                     from(ctx, new JSONObject(new String(raw, StandardCharsets.UTF_8)));
-            if (saved.until > System.currentTimeMillis()) return saved;
+            if (saved.until > System.currentTimeMillis()) {
+                saved.restorePosition(ctx);
+                return saved;
+            }
         } catch (Exception ignored) {
         }
         forget(ctx);
