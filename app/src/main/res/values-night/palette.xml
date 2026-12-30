@@ -10,4 +10,6 @@
     <color name="stroke">#404040</color>
     <color name="positive">#70DAB0</color>
     <color name="error">#FFA9A5</color>
+    <color name="chat_accent">#AB5949</color>
+    <color name="chat_user">#50352F</color>
 </resources>

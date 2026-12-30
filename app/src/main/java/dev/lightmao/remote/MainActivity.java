@@ -17,18 +17,25 @@ import android.widget.*;
 
 import org.json.*;
 
+import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Locale;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLPeerUnverifiedException;
 
 public class MainActivity extends MaoActivity {
-    private TextView detail, noResults;
-    private ImageButton action;
-    private EditText search;
+    private TextView detail;
+    private ImageButton action, attach, microphone;
+    private LinearLayout chips;
+    private HorizontalScrollView fileStrip;
+    private final HashMap<String, ArrayList<ChatFile>> attachments = new HashMap<>();
+    private VoiceChat voice;
+    private AtomicBoolean upload;
+    private boolean dictate;
+    private ConversationPicker picker;
     private final HashMap<String, String> drafts = new HashMap<>();
     // Only InternetRemote persists a session, encrypted with Android Keystore.
     private static Remote remote;
@@ -44,7 +51,7 @@ public class MainActivity extends MaoActivity {
     private String project, projectName, session, run = "", snapshot = "";
     private LinearLayout root, list;
     private ScrollView scroll;
-    private TextView status, title;
+    private TextView status;
     private EditText input;
     private DecisionCard decision;
     private FilePreview preview;
@@ -79,6 +86,7 @@ public class MainActivity extends MaoActivity {
         Remote host;
         String project, projectName, session;
         HashMap<String, String> drafts;
+        HashMap<String, ArrayList<ChatFile>> attachments;
     }
 
     @Override
@@ -91,6 +99,7 @@ public class MainActivity extends MaoActivity {
         w.projectName = projectName;
         w.session = session;
         w.drafts = drafts;
+        w.attachments = attachments;
         return w;
     }
 
@@ -101,10 +110,9 @@ public class MainActivity extends MaoActivity {
             project = w.project;
             projectName = w.projectName;
             drafts.putAll(w.drafts);
-            if (w.session != null) conversation(w.session);
-            else if (project != null) sessions();
-            else projects();
-        } else if (remote != null) projects();
+            attachments.putAll(w.attachments);
+            conversation(w.session);
+        } else if (remote != null) conversation(null);
         else {
             pairing();
             request(
@@ -113,17 +121,21 @@ public class MainActivity extends MaoActivity {
                     saved -> {
                         if (saved != null) {
                             remote = saved;
-                            projects();
+                            conversation(null);
                         }
                     });
         }
     }
 
+    private String draftKey() {
+        return session.isEmpty() ? "new/" + project : session;
+    }
+
     private void rememberDraft() {
         if (session != null && input != null) {
             String draft = input.getText().toString();
-            if (draft.isEmpty()) drafts.remove(session);
-            else drafts.put(session, draft);
+            if (draft.isEmpty()) drafts.remove(draftKey());
+            else drafts.put(draftKey(), draft);
         }
     }
 
@@ -139,8 +151,8 @@ public class MainActivity extends MaoActivity {
         unconfirmedWrite = false;
         session = null;
         decision = null;
-        input = search = null;
-        title = detail = noResults = null;
+        input = null;
+        detail = null;
         action = null;
         loading = writing = false;
         root = layout(true);
@@ -170,11 +182,6 @@ public class MainActivity extends MaoActivity {
     }
 
     private void feedback(String value, boolean failed) {
-        if (detail != null && remote != null && session == null) {
-            boolean online = !failed && value.isEmpty();
-            detail.setTextColor(online ? positive : muted);
-            detail.setText((online ? "●  " : "") + connection());
-        }
         status.setText(value);
         status.setTextColor(failed ? error : muted);
         status.setVisibility(value.isEmpty() ? View.GONE : View.VISIBLE);
@@ -184,6 +191,7 @@ public class MainActivity extends MaoActivity {
         screen();
         project = null;
         drafts.clear();
+        attachments.clear();
         LinearLayout bar = layout(false);
         bar.setPadding(dp(22), dp(4), dp(8), dp(4));
         flex(bar, text("轻喵", 19, ink, true));
@@ -250,6 +258,11 @@ public class MainActivity extends MaoActivity {
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
         super.onRequestPermissionsResult(request, permissions, grants);
+        if (request == 5) {
+            if (grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) startVoice();
+            else feedback("未获麦克风权限，可在系统设置中允许后再试", true);
+            return;
+        }
         if (grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) scan();
         else feedback("未获得相机权限，仍可粘贴配对码", true);
     }
@@ -257,6 +270,17 @@ public class MainActivity extends MaoActivity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == 4 && result == RESULT_OK && data != null && session != null) {
+            String key = draftKey();
+            ArrayList<ChatFile> current = new ArrayList<>(files());
+            request(true, () -> ChatFile.select(getContentResolver(), data, current), selected -> {
+                attachments.put(key, selected);
+                renderFiles();
+                feedback("", false);
+                readSession();
+            });
+            updateAction();
+        }
         if (request == 2 && result == RESULT_OK && data != null) pair(data.getStringExtra("code"));
         if (request == 3 && result == RESULT_OK && data != null && data.getData() != null) {
             feedback("正在识别配对二维码…", false);
@@ -287,7 +311,7 @@ public class MainActivity extends MaoActivity {
                 () -> Remote.pair(getApplicationContext(), code),
                 r -> {
                     remote = r;
-                    projects();
+                    conversation(null);
                 });
     }
 
@@ -314,219 +338,157 @@ public class MainActivity extends MaoActivity {
                 .show();
     }
 
-    private void header(String name, Runnable refresh) {
+    private void chooseConversation(boolean projects) {
+        if (writing || (picker != null && picker.isShowing())) return;
+        picker = new ConversationPicker(this, remote, worker, project, projectName, session, projects,
+                (nextProject, name, id) -> {
+                    if (nextProject.equals(project) && id.equals(session) && !snapshot.isEmpty()) return;
+                    rememberDraft();
+                    session = null;
+                    project = nextProject;
+                    projectName = name;
+                    conversation(id);
+                });
+        picker.setOnDismissListener(dialog -> { if (picker == dialog) picker = null; });
+        picker.show();
+    }
+
+    private void computerMenu() {
+        if (writing) return;
+        String network = remote instanceof InternetRemote ? "公网" : "局域网";
+        boolean fresh = "".equals(session);
+        new AlertDialog.Builder(this)
+                .setTitle(remote.computer + " · " + network)
+                .setItems(new String[]{fresh ? "查看历史会话" : "刷新对话", "断开连接"}, (d, i) -> {
+                    if (i == 1) disconnect();
+                    else if (fresh) chooseConversation(false);
+                    else if (session == null) conversation(null);
+                    else {
+                        version = "";
+                        readSession();
+                    }
+                })
+                .setNegativeButton("取消", null).show();
+    }
+
+    private void chatHeader() {
         LinearLayout bar = layout(false);
-        bar.setPadding(dp(6), dp(4), dp(6), dp(4));
-        if (project == null) {
-            ImageView brand = icon(R.drawable.moon_cat, ink, 48);
-            brand.setPadding(dp(7), dp(7), dp(7), dp(7));
-            bar.addView(brand);
-        } else bar.addView(tool(R.drawable.ic_back, "返回", this::onBackPressed));
-        LinearLayout labels = layout(true);
-        labels.setPadding(dp(6), 0, dp(6), 0);
-        title = line(name, 17, ink, true);
-        detail = line(session == null ? "●  " + connection() : projectName, 12,
-                session == null ? positive : muted, false);
-        add(labels, title, 0);
-        add(labels, detail, 1);
-        flex(bar, labels);
-        if (project == null) {
-            bar.addView(tool(R.drawable.ic_desktop, "断开电脑连接", () -> {
-                if (!writing) disconnect();
-            }));
-        }
-        bar.addView(tool(R.drawable.ic_refresh, "刷新", () -> {
-            if (!writing && !loading) refresh.run();
-        }));
+        bar.setPadding(dp(6), dp(4), dp(6), 0);
+        bar.addView(tool(R.drawable.ic_folder, "切换项目", () -> chooseConversation(true)));
+        LinearLayout profile = layout(true);
+        profile.setGravity(Gravity.CENTER);
+        boolean compact = getResources().getConfiguration().screenHeightDp < 550;
+        ImageView avatar = icon(R.drawable.assistant_coral, ink, compact ? 30 : 44);
+        avatar.clearColorFilter();
+        profile.addView(avatar);
+        TextView name = line("轻喵", 15, ink, true);
+        Drawable chevron = getDrawable(R.drawable.ic_down).mutate();
+        chevron.setBounds(0, 0, dp(13), dp(13));
+        chevron.setTint(muted);
+        name.setCompoundDrawablesRelative(null, null, chevron, null);
+        name.setCompoundDrawablePadding(dp(3));
+        name.setPadding(dp(10), dp(2), dp(6), dp(2));
+        LinearLayout.LayoutParams chip = new LinearLayout.LayoutParams(-2, -2);
+        chip.topMargin = dp(2);
+        profile.addView(name, chip);
+        profile.setContentDescription("轻喵，历史会话与新建会话");
+        clickable(profile, paper, 20, () -> chooseConversation(false));
+        flex(bar, profile);
+        bar.addView(tool(R.drawable.ic_desktop, "电脑连接与刷新", this::computerMenu));
         add(root, bar, 0);
-        if (session == null) {
-            TextView heading = text(project == null ? "项目" : "会话", 26, ink, true);
-            heading.setPadding(dp(20), 0, dp(20), 0);
-            add(root, heading, 14);
-            searchBox();
-        }
-        add(root, status, 2);
+        detail = line("", 12, muted, false);
+        detail.setGravity(Gravity.CENTER);
+        detail.setPadding(dp(20), 0, dp(20), dp(4));
+        add(root, detail, 2);
+        add(root, status, 0);
         content();
     }
 
-    private String connection() {
-        return (remote instanceof InternetRemote ? "公网" : "局域网") + " · " + remote.computer;
-    }
-
-    private void searchBox() {
-        LinearLayout row = layout(false);
-        row.setBackground(box(soft, 24));
-        row.setPadding(dp(14), 0, 0, 0);
-        row.addView(icon(R.drawable.ic_search, muted, 20));
-        search = field(project == null ? "搜索项目" : "搜索已加载的会话");
-        search.setSingleLine();
-        search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
-        flex(row, search);
-        ImageButton clear = tool(R.drawable.ic_close, "清空搜索", () -> search.setText(""));
-        clear.setBackground(null);
-        clear.setVisibility(View.INVISIBLE);
-        row.addView(clear);
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
-        p.setMargins(dp(18), dp(12), dp(18), dp(8));
-        root.addView(row, p);
-        noResults = centered("", 15, muted, false);
-        noResults.setVisibility(View.GONE);
-        noResults.setPadding(0, dp(14), 0, 0);
-        add(list, noResults, 0);
-        watch(search, () -> {
-            clear.setVisibility(search.length() == 0 ? View.INVISIBLE : View.VISIBLE);
-            filter();
-            scroll.scrollTo(0, 0);
-        });
-    }
-
-    private void filter() {
-        String q = search.getText().toString().trim().toLowerCase(Locale.ROOT);
-        boolean found = false;
-        for (int i = 0; i < list.getChildCount(); i++) {
-            View row = list.getChildAt(i);
-            if (!(row.getTag() instanceof String key)) continue;
-            boolean show = key.contains(q);
-            row.setVisibility(show ? View.VISIBLE : View.GONE);
-            found |= show;
-        }
-        noResults.setText(!q.isEmpty() ? "没有匹配的结果"
-                : project == null ? "请先在电脑上创建项目" : "还没有会话，点下方按钮开始");
-        noResults.setVisibility(found || loading ? View.GONE : View.VISIBLE);
-    }
-
-    private void row(String name, String preview, String state, Runnable tap) {
-        LinearLayout row = layout(false);
-        row.setPadding(dp(8), dp(14), dp(8), dp(14));
-        boolean busy = state.equals("running");
-        boolean failed = state.equals("failed");
-        row.addView(icon(project == null ? R.drawable.ic_folder : R.drawable.ic_chat,
-                busy ? positive : muted, 21));
-        LinearLayout body = layout(true);
-        body.setPadding(dp(14), 0, dp(8), 0);
-        add(body, line(name, 16, ink, true), 0);
-        if (!preview.isEmpty()) add(body, line(preview, 14, muted, false), 4);
-        flex(row, body);
-        if (busy || failed) row.addView(text(busy ? "● 执行中" : "失败", 12, busy ? positive : error, false));
-        else row.addView(icon(R.drawable.ic_chevron, muted, 16));
-        row.setTag((name + "\n" + preview).toLowerCase(Locale.ROOT));
-        clickable(row, paper, 14, () -> {
-            if (!writing) tap.run();
-        });
-        add(list, row, 0);
-    }
-
-    private void projects() {
-        screen();
-        project = null;
-        header("我的电脑", this::loadProjects);
-        loadProjects();
-    }
-
-    private void loadProjects() {
-        feedback("正在读取项目…", false);
-        request(false, () -> remote.call("projects"), r -> {
-            feedback("", false);
-            JSONArray items = r.getJSONArray("projects");
-            list.removeViews(1, list.getChildCount() - 1); // Keep the search placeholder.
-            for (int i = 0; i < items.length(); i++) {
-                JSONObject item = items.getJSONObject(i);
-                row(item.getString("name"), "", "", () -> {
-                    project = item.optString("id");
-                    projectName = item.optString("name");
-                    sessions();
-                });
+    private void openLast() {
+        Remote host = remote;
+        feedback("正在同步…", false);
+        request(false, () -> host.call("projects"), result -> {
+            host.mobileMedia = result.optBoolean("mobileMedia");
+            JSONArray projects = result.getJSONArray("projects");
+            if (projects.length() == 0) {
+                feedback("请先在电脑上创建项目，再点右上角刷新", false);
+                return;
             }
-            filter();
-        });
-    }
-
-    private void sessions() {
-        screen();
-        header(projectName, () -> loadPage(""));
-        TextView create = button("新建会话", R.drawable.ic_edit, true, () -> {
-            if (writing) return;
+            JSONObject target = projects.getJSONObject(0);
+            for (int i = 0; i < projects.length(); i++) {
+                JSONObject item = projects.getJSONObject(i);
+                if (item.getString("id").equals(host.lastProject)) {
+                    target = item;
+                    break;
+                }
+            }
+            project = target.getString("id");
+            projectName = target.getString("name");
+            if (project.equals(host.lastProject) && host.lastSession != null) {
+                conversation(host.lastSession);
+                return;
+            }
             String id = project;
-            feedback("正在新建会话…", false);
-            request(true, () -> remote.call("create", "project", id),
-                    r -> conversation(r.getString("id")));
-        });
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
-        p.gravity = Gravity.CENTER_HORIZONTAL;
-        p.setMargins(0, dp(8), 0, dp(16));
-        create.setPadding(dp(26), dp(14), dp(26), dp(14));
-        root.addView(create, p);
-        loadPage("");
-    }
-
-    private void loadPage(String cursor) {
-        String id = project;
-        feedback("正在读取会话…", false);
-        request(false, () -> remote.call("sessions", "project", id, "cursor", cursor), r -> {
-            feedback("", false);
-            JSONArray items = r.getJSONArray("sessions");
-            if (cursor.isEmpty()) list.removeViews(1, list.getChildCount() - 1);
-            else list.removeViewAt(list.getChildCount() - 1);
-            for (int i = 0; i < items.length(); i++) {
-                JSONObject item = items.getJSONObject(i);
-                String sub = item.optString("preview").replaceFirst("^#{1,6} +", "");
-                row(item.getString("title"), sub, item.optString("status"),
-                        () -> conversation(item.optString("id")));
-            }
-            String next = r.optString("cursor");
-            if (!next.isEmpty()) add(list, button("加载更多", 0, false, () -> {
-                if (!loading && !writing) loadPage(next);
-            }), 12);
-            filter();
+            request(false, () -> host.call("sessions", "project", id, "cursor", ""), page -> {
+                JSONArray items = page.getJSONArray("sessions");
+                conversation(items.length() == 0 ? "" : items.getJSONObject(0).getString("id"));
+            });
         });
     }
 
+    // null is the initial lookup. An empty id is a local, unsent conversation.
     private void conversation(String id) {
         screen();
         session = id;
         run = snapshot = version = "";
-        header("会话", this::readSession);
-        feedback("正在同步…", false);
-        list.setPadding(dp(20), dp(8), dp(20), dp(12));
-        LinearLayout compose = layout(true);
-        GradientDrawable border = box(paper, 26);
+        chatHeader();
+        list.setPadding(dp(14), dp(4), dp(14), dp(12));
+        fileStrip = new HorizontalScrollView(this);
+        fileStrip.setHorizontalScrollBarEnabled(false);
+        chips = layout(false);
+        chips.setPadding(dp(14), 0, dp(8), 0);
+        fileStrip.addView(chips);
+        add(root, fileStrip, 0);
+        LinearLayout compose = layout(false);
+        compose.setBaselineAligned(false);
+        GradientDrawable border = box(paper, 27);
         border.setStroke(dp(1), stroke);
         compose.setBackground(border);
-        compose.setElevation(dp(3));
-        compose.setPadding(dp(6), dp(4), dp(6), dp(4));
-        input = field("给轻喵发送任务");
-        input.setText(drafts.getOrDefault(id, ""));
+        compose.setElevation(dp(2));
+        compose.setPadding(dp(3), dp(2), dp(3), dp(2));
+        attach = tool(R.drawable.ic_plus, "添加附件", this::pickFiles);
+        compose.addView(attach);
+        input = field("发送消息");
+        input.setPadding(0, dp(10), 0, dp(10));
+        input.setEnabled(id != null);
+        input.setText(id == null ? "" : drafts.getOrDefault(draftKey(), ""));
         input.setSelection(input.length());
         input.setMaxLines(getResources().getConfiguration().screenHeightDp < 550 ? 2 : 4);
-        add(compose, input, 0);
-        LinearLayout controls = layout(false);
-        LinearLayout context = layout(false);
-        context.setPadding(dp(12), 0, dp(10), 0);
-        context.setMinimumHeight(dp(48));
-        context.addView(icon(R.drawable.ic_folder, muted, 17));
-        TextView label = line(projectName, 13, muted, false);
-        label.setPadding(dp(7), 0, dp(6), 0);
-        context.addView(label, new LinearLayout.LayoutParams(-2, -2, 1));
-
-        context.addView(icon(R.drawable.ic_down, muted, 14));
-        context.setContentDescription("切换项目，当前为" + projectName);
-        clickable(context, paper, 20, () -> { if (!writing) projects(); });
-        LinearLayout slot = layout(false);
-        slot.addView(context, new LinearLayout.LayoutParams(-2, -2));
-        flex(controls, slot);
+        flex(compose, input);
+        microphone = tool(R.drawable.ic_mic, "语音", this::voiceMenu);
+        microphone.setPadding(dp(14), dp(14), dp(14), dp(14));
+        compose.addView(microphone);
         action = tool(R.drawable.ic_send, "发送", this::submit);
-        controls.addView(action);
-        add(compose, controls, 0);
+        compose.addView(action);
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
         p.setMargins(dp(14), dp(6), dp(14), dp(12));
         root.addView(compose, p);
         watch(input, this::updateAction);
-        updateAction();
+        renderFiles();
         scroll.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if (ob > ot && b - t < ob - ot && list.getHeight() - scroll.getScrollY() <= ob - ot + dp(64))
                 scrollToEnd();
         });
-        readSession();
+        if (id == null) openLast();
+        else if (id.isEmpty()) {
+            detail.setText(projectName + " · 新会话");
+            snapshot = "new";
+            welcome();
+            updateAction();
+        } else {
+            feedback("正在同步…", false);
+            readSession();
+        }
     }
 
     @Override
@@ -541,43 +503,108 @@ public class MainActivity extends MaoActivity {
         target.post(() -> target.scrollTo(0, messages.getHeight()));
     }
 
+    private ArrayList<ChatFile> files() {
+        return session == null ? new ArrayList<>() : attachments.getOrDefault(draftKey(), new ArrayList<>());
+    }
+
+    private void renderFiles() {
+        chips.removeAllViews();
+        fileStrip.setVisibility(files().isEmpty() ? View.GONE : View.VISIBLE);
+        for (ChatFile file : files()) {
+            LinearLayout chip = layout(false);
+            chip.setBackground(box(soft, 16));
+            chip.setPadding(dp(12), 0, 0, 0);
+            TextView name = line(file.name, 14, ink, false);
+            name.setMaxWidth(dp(200));
+            chip.addView(name);
+            ImageButton remove = tool(R.drawable.ic_close, "移除" + file.name, () -> {
+                if (writing) return;
+                files().remove(file);
+                renderFiles();
+            });
+            remove.setBackground(null);
+            remove.setPadding(dp(16), dp(16), dp(16), dp(16));
+            chip.addView(remove);
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
+            p.rightMargin = dp(8);
+            chips.addView(chip, p);
+        }
+        updateAction();
+    }
+
+    private boolean mediaAvailable() {
+        if (writing || session == null) return false;
+        if (remote.mobileMedia) return true;
+        feedback("请更新电脑端轻喵以使用语音和附件，仍可发送文字", true);
+        return false;
+    }
+
+    private void pickFiles() {
+        if (!mediaAvailable()) return;
+        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), 4);
+    }
+
+    private void voiceMenu() {
+        if (!mediaAvailable()) return;
+        new AlertDialog.Builder(this).setTitle("语音")
+                .setItems(new String[]{"语音聊天", "语音输入"}, (dialog, index) -> {
+                    dictate = index == 1;
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                        startVoice();
+                    else requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 5);
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private void startVoice() {
+        if (!mediaAvailable() || voice != null) return;
+        ui.removeCallbacks(poll);
+        ui.removeCallbacks(retry);
+        voice = new VoiceChat(this, remote, worker, dictate, text -> {
+            if (input.length() > 0) input.append(" ");
+            input.append(text);
+            input.requestFocus();
+        });
+        voice.setOnDismissListener(dialog -> {
+            voice = null;
+            if (active && !isDestroyed()) readSession();
+        });
+        voice.show();
+    }
+
     private void updateAction() {
+        if (upload != null && !writing) upload = null;
+        boolean transferring = upload != null && upload.get();
         boolean busy = !run.isEmpty();
+        attach.setEnabled(!writing && session != null);
+        microphone.setEnabled(!writing && session != null);
         boolean enabled = !writing && !snapshot.isEmpty()
-                && (busy || !input.getText().toString().trim().isEmpty());
+                && (busy || !input.getText().toString().trim().isEmpty() || !files().isEmpty());
+        enabled |= transferring;
         action.setEnabled(enabled);
-        action.setImageResource(busy ? R.drawable.ic_stop : R.drawable.ic_send);
-        action.setContentDescription(busy ? "停止任务" : "发送");
-        action.setColorFilter(enabled ? paper : muted);
-        action.setBackground(new InsetDrawable(box(enabled ? ink : soft, 22), dp(4)));
+        action.setImageResource(busy || transferring ? R.drawable.ic_stop : R.drawable.ic_send);
+        action.setContentDescription(transferring ? "取消上传" : busy ? "停止任务" : "发送");
+        action.setColorFilter(android.graphics.Color.WHITE);
+        action.setBackground(new InsetDrawable(box(getColor(R.color.chat_accent), 20), dp(5)));
+        action.setAlpha(enabled ? 1f : 0.48f);
     }
 
     private void welcome() {
-        list.setGravity(Gravity.CENTER);
-        list.addView(icon(R.drawable.moon_cat, ink, 64));
-        add(list, centered("想让轻喵做点什么？", 23, ink, true), 16);
-        add(list, centered("任务将在「" + remote.computer + "」上执行", 14, muted, false), 6);
-        suggestion("梳理项目进展", "请梳理当前项目的进展，列出已完成的工作和接下来的重点。", 26);
-        suggestion("总结项目文档", "请阅读当前项目的主要文档，提炼核心内容和待确认的问题。", 10);
-    }
-
-    private void suggestion(String label, String prompt, int gap) {
-        TextView v = button(label, 0, false, () -> {
-            if (writing) return;
-            if (input.length() > 0) input.append("\n");
-            input.append(prompt);
-            input.requestFocus();
-            getSystemService(InputMethodManager.class).showSoftInput(input, 0);
-        });
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
-        p.gravity = Gravity.CENTER_HORIZONTAL;
-        p.topMargin = dp(gap);
-        list.addView(v, p);
+        bubble(false, "我是轻喵，今天想聊点什么？", null);
     }
 
     private void submit() {
+        if (upload != null && upload.compareAndSet(true, false)) {
+            action.setEnabled(false);
+            feedback("正在取消上传…", false);
+            return;
+        }
         if (writing) return;
         String text = input.getText().toString().trim(), current = run, id = session;
+        if (current.isEmpty() && !files().isEmpty() && !mediaAvailable()) return;
+        if (text.isEmpty() && !files().isEmpty()) text = "请查看附件。";
+        final String prompt = text;
         if (!current.isEmpty()) {
             new AlertDialog.Builder(this)
                     .setTitle("停止当前任务？")
@@ -589,6 +616,19 @@ public class MainActivity extends MaoActivity {
                                 if (current.equals(run)) mutate("stop", current, id);
                             })
                     .show();
+        } else if (!text.isEmpty() && id.isEmpty()) {
+            String target = project;
+            input.setEnabled(false);
+            action.setEnabled(false);
+            feedback("正在新建会话…", false);
+            request(true, () -> remote.call("create", "project", target), r -> {
+                String created = r.getString("id");
+                String key = draftKey();
+                drafts.remove(key);
+                if (attachments.containsKey(key)) attachments.put(created, attachments.remove(key));
+                session = created;
+                mutate("send", prompt, created);
+            });
         } else if (!text.isEmpty()) mutate("send", text, id);
         else input.setError("请先输入任务");
     }
@@ -596,20 +636,44 @@ public class MainActivity extends MaoActivity {
     private void mutate(String kind, String payload, String id) {
         if (writing) return;
         boolean send = kind.equals("send");
+        Remote host = remote;
+        ArrayList<ChatFile> selected = new ArrayList<>(files());
+        AtomicBoolean transferring = send && !selected.isEmpty() ? new AtomicBoolean(true) : null;
+        upload = transferring;
+        int epoch = page;
         feedback(send ? "正在发送…" : "正在停止…", false);
         input.setEnabled(false);
         action.setEnabled(false);
         request(
                 true,
-                () ->
-                        send
-                                ? remote.call("send", "session", id, "prompt", payload)
-                                : remote.call("stop", "run", payload),
+                () -> {
+                    if (!send) return host.call("stop", "run", payload);
+                    if (selected.isEmpty()) return host.call("send", "session", id, "prompt", payload);
+                    String token = ChatFile.upload(getContentResolver(), host, id, selected, transferring,
+                            label -> ui.post(() -> {
+                                if (page == epoch && writing && transferring.get()) feedback(label, false);
+                            }));
+                    if (!transferring.compareAndSet(true, false))
+                        throw new Remote.Failure("已取消上传，附件保留在草稿中");
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                    ui.post(() -> {
+                        if (page != epoch || isDestroyed()) return;
+                        updateAction();
+                        feedback("正在发送…", false);
+                    });
+                    return host.call("send", "session", id, "prompt", payload, "upload", token);
+                },
                 r -> {
-                    if (send) input.setText("");
+                    if (send) {
+                        input.setText("");
+                        attachments.remove(draftKey());
+                        renderFiles();
+                    }
                     snapshot = version = "";
+                    updateAction();
                     readSession();
                 });
+        updateAction();
     }
 
     // Skip generic fallback labels, keeping the original model indices intact.
@@ -702,7 +766,7 @@ public class MainActivity extends MaoActivity {
     }
 
     private void readSession() {
-        if (loading || writing || session == null) return;
+        if (loading || writing || session == null || session.isEmpty() || voice != null) return;
         ui.removeCallbacks(poll);
         String id = session;
         String known = version;
@@ -715,17 +779,15 @@ public class MainActivity extends MaoActivity {
                         return;
                     }
                     version = r.optString("version");
-                    title.setText(r.optString("title"));
+                    remote.mobileMedia = r.optBoolean("mobileMedia", remote.mobileMedia);
+                    if (!id.equals(remote.lastSession) || !project.equals(remote.lastProject))
+                        remote.remember(getApplicationContext(), project, id, worker);
                     run = r.optString("run");
                     String state = r.optString("status");
-                    String label =
-                            switch (state) {
-                                case "completed" -> "已完成";
-                                case "cancelled" -> "已停止";
-                                case "failed" -> "执行失败";
-                                case "interrupted" -> "任务中断";
-                                default -> "等待任务";
-                            };
+                    String label = projectName + " · " + r.optString("title", "新会话");
+                    if (state.equals("failed")) label = "执行失败 · " + label;
+                    else if (state.equals("interrupted")) label = "任务中断 · " + label;
+                    else if (state.equals("cancelled")) label = "已停止 · " + label;
                     JSONObject item = run.isEmpty() ? null : r.optJSONObject("decision");
                     if (item != null) label = "等待你选择";
                     else if (!run.isEmpty()) label = "执行中  ·  工具调用 " + r.optInt("tools") + " 次";
@@ -735,7 +797,7 @@ public class MainActivity extends MaoActivity {
                     detail.setTextColor(state.equals("failed") ? error : run.isEmpty() ? muted : positive);
                     input.setEnabled(true);
                     input.setHint(item != null ? "请在问题卡片中回答" :
-                            run.isEmpty() ? "给轻喵发送任务" : "可先写下下一条任务");
+                            run.isEmpty() ? "发送消息" : "可先写下下一条任务");
                     String next = r.toString();
                     if (!next.equals(snapshot)) {
                         boolean bottom =
@@ -781,15 +843,24 @@ public class MainActivity extends MaoActivity {
             v.setLineSpacing(dp(4), 1);
             v.setTextIsSelectable(true);
             v.setPadding(dp(16), dp(11), dp(16), dp(11));
-            v.setBackground(box(soft, 20));
+            v.setBackground(box(getColor(R.color.chat_user), 20));
             LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
             p.gravity = Gravity.END;
             p.setMargins(dp(36), dp(16), 0, 0);
             list.addView(v, p);
+            if (message.optInt("attachments") > 0) {
+                TextView count = text(message.optInt("attachments") + " 个附件", 13, muted, false);
+                count.setGravity(Gravity.END);
+                add(list, count, 4);
+            }
             return;
         }
         LinearLayout reply = layout(true);
-        add(list, reply, 16);
+        reply.setBackground(box(soft, 20));
+        reply.setPadding(dp(15), dp(11), dp(15), dp(11));
+        LinearLayout.LayoutParams bubble = new LinearLayout.LayoutParams(-2, -2);
+        bubble.setMargins(0, dp(14), dp(20), 0);
+        if (!value.isEmpty()) list.addView(reply, bubble);
         JSONArray entries = message == null ? null : message.optJSONArray("files");
         java.util.ArrayList<String> files = new java.util.ArrayList<>();
         if (entries != null) {
@@ -814,9 +885,11 @@ public class MainActivity extends MaoActivity {
                         .setItems(labels, (d, i) -> open.accept(names[i]))
                         .setNegativeButton("取消", null).show();
             });
-            add(reply, show, 14);
+            LinearLayout.LayoutParams file = new LinearLayout.LayoutParams(-2, -2);
+            file.topMargin = dp(8);
+            list.addView(show, file);
         }
-        if (!value.isEmpty()) {
+        if (message != null && !value.isEmpty()) {
             ImageButton copy = tool(R.drawable.ic_copy, "复制回复", () -> {
                 getSystemService(ClipboardManager.class).setPrimaryClip(
                         ClipData.newPlainText("轻喵", value));
@@ -893,11 +966,12 @@ public class MainActivity extends MaoActivity {
                                         // Never replay a mutation. Reconcile its result with a fresh read.
                                         if (write) {
                                             unconfirmedWrite = true;
-                                            scheduleRetry(e, session == null
-                                                    ? () -> loadPage("") : this::readSession);
-                                            msg = "未收到确认，正在刷新结果，请勿重复提交";
+                                            if (session != null && !session.isEmpty())
+                                                scheduleRetry(e, this::readSession);
+                                            msg = pendingRead == null ? "未收到新建确认，请在历史会话中核对"
+                                                    : "未收到确认，正在刷新结果，请勿重复提交";
                                         } else {
-                                            // Keep the list cursor but invalidate the chat version.
+                                            // Retry startup reads as-is, otherwise fetch a fresh chat.
                                             msg = scheduleRetry(e, session == null
                                                     ? () -> request(false, job, success) : this::readSession);
                                         }
@@ -922,9 +996,7 @@ public class MainActivity extends MaoActivity {
             feedback("正在处理，请稍候…", false);
             return;
         }
-        if (session != null) sessions();
-        else if (project != null) projects();
-        else super.onBackPressed();
+        if (remote == null || !moveTaskToBack(true)) super.onBackPressed();
     }
 
     @Override
@@ -945,6 +1017,7 @@ public class MainActivity extends MaoActivity {
     @Override
     protected void onPause() {
         active = false;
+        if (voice != null) voice.dismiss();
         if (preview != null && preview.isShowing()) preview.pauseMedia();
         getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
         networkCallback = null;
@@ -955,6 +1028,8 @@ public class MainActivity extends MaoActivity {
 
     @Override
     protected void onDestroy() {
+        if (picker != null) picker.dismiss();
+        if (voice != null) voice.dismiss();
         if (preview != null) preview.dismiss();
         worker.shutdownNow();
         ui.removeCallbacksAndMessages(null);
